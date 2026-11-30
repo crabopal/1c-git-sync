@@ -154,7 +154,7 @@ $GitHome          = Join-Path $WorkDir "git-home"
 $GitRepo          = Join-Path $WorkDir "repo"
 $ConfigExportPath = Join-Path $GitRepo "Config"
 $ConfigPath       = Join-Path $WorkDir "config.json"
-$AppVersion       = "2.1.4"
+$AppVersion       = "2.1.5"
 $AppGitHubRepo    = "crabopal/1c-git-sync"
 
 # === ГЛОБАЛЬНЫЙ КОНТЕКСТ ПРОГРЕССА ===
@@ -1747,6 +1747,29 @@ function Show-SettingsForm {
 
     # --- Настройки ---
     $stackSettings = New-UiStack -Parent $pageSettings
+
+    $localRepoCard = New-UiCard -Stack $stackSettings -Title "Локальный репозиторий" -BodyHeight 36
+    $tbLocalRepo = New-UiTextBox -Parent $localRepoCard.Body -Top 2 -Width 460 -Value $GitRepo
+    $tbLocalRepo.ReadOnly = $true
+    $tbLocalRepo.BackColor = $c.Window
+    $tip.SetToolTip($tbLocalRepo, "Путь к локальной копии репозитория. Текст можно выделить и скопировать (Ctrl+C)")
+    $btnOpenLocalRepo = New-UiButton -Parent $localRepoCard.Body -Text "Открыть" -Width 96 -Height 28 -Kind Secondary
+    $btnOpenLocalRepo.Top = 0
+    $tip.SetToolTip($btnOpenLocalRepo, "Открыть папку локального репозитория в проводнике")
+    $btnOpenLocalRepo.Add_Click({
+        if (Test-Path -LiteralPath $GitRepo) {
+            Invoke-Item -LiteralPath $GitRepo
+        }
+        else {
+            [void][System.Windows.Forms.MessageBox]::Show(
+                "Папка репозитория ещё не создана.`r`nОна появится после первой выгрузки или загрузки.`r`n`r`n$GitRepo",
+                "Локальный репозиторий",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information)
+        }
+    })
+    Register-UiGrow -Parent $localRepoCard.Body -Box $tbLocalRepo -Button $btnOpenLocalRepo
+
     $baseCard = New-UiCard -Stack $stackSettings -Title "База" -BodyHeight 280
     $bodyBase = $baseCard.Body
 
