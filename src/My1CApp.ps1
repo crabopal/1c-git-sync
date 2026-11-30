@@ -429,6 +429,41 @@ function Test-GitRemoteBranchExists {
     return [bool]($ls.Stdout -and $ls.Stdout.Trim())
 }
 
+# Список веток origin без клонирования: локальные ветки первыми, затем остальные, по алфавиту.
+function Get-GitRemoteBranchNames {
+    param([string]$GitExe, [string]$RemoteUrl, [string]$GitHome)
+
+    $env:HOME = $GitHome
+    $r = Invoke-Git -GitExe $GitExe -GitArgs @("ls-remote", "--heads", $RemoteUrl) -IgnoreExitCode -Quiet
+    if ($r.ExitCode -ne 0) {
+        $text = ((@($r.Stdout, $r.Stderr) | Where-Object { $_ }) -join " ").Trim()
+        if (-not $text) { $text = "код $($r.ExitCode)" }
+        throw "Не удалось получить список веток: $text"
+    }
+
+    $remote = New-Object System.Collections.Generic.List[string]
+    foreach ($line in ([string]$r.Stdout -split "`n")) {
+        if ($line -match 'refs/heads/(\S+)$') { [void]$remote.Add($Matches[1]) }
+    }
+
+    $local = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath (Join-Path $GitRepo ".git")) {
+        $lr = Invoke-Git -GitExe $GitExe -WorkingDirectory $GitRepo `
+            -GitArgs @("for-each-ref", "--format=%(refname:short)", "refs/heads") -IgnoreExitCode -Quiet
+        foreach ($line in ([string]$lr.Stdout -split "`n")) {
+            $name = $line.Trim()
+            if ($name) { [void]$local.Add($name) }
+        }
+    }
+
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($name in ($local | Sort-Object)) { [void]$result.Add($name) }
+    foreach ($name in ($remote | Sort-Object)) {
+        if ($result -notcontains $name) { [void]$result.Add($name) }
+    }
+    return $result.ToArray()
+}
+
 function ConvertTo-ComparableGitUrl {
     param([string]$Url)
     if (-not $Url) { return "" }
@@ -1808,8 +1843,21 @@ function Show-SettingsForm {
     [void](New-UiCaption -Parent $gitCard.Body -Text "Ветка" -Top 56)
     $branchValue = "main"
     if ($Existing.GitBranch) { $branchValue = $Existing.GitBranch }
-    $tbBranch = New-UiTextBox -Parent $gitCard.Body -Top 76 -Width 280 -Value $branchValue
-    $tip.SetToolTip($tbBranch, "Если ветки ещё нет на сервере, она будет создана при первой отправке")
+    $cbBranch = New-Object System.Windows.Forms.ComboBox
+    $cbBranch.Left = 0
+    $cbBranch.Top = 76
+    $cbBranch.Width = 280
+    $cbBranch.DropDownStyle = "DropDown"
+    $cbBranch.Font = $script:UiFont
+    $cbBranch.Text = $branchValue
+    $gitCard.Body.Controls.Add($cbBranch)
+    $tip.SetToolTip($cbBranch, "Выберите ветку из списка или впишите имя новой: она будет создана при первой отправке")
+
+    $btnRefreshBranches = New-UiButton -Parent $gitCard.Body -Text "Обновить ветки" -Width 150 -Height 28 -Kind Secondary
+    $btnRefreshBranches.Left = 288
+    $btnRefreshBranches.Top = 74
+    $tip.SetToolTip($btnRefreshBranches, "Получает список веток с удалённого репозитория по URL выше. При первом обращении Git может показать окно авторизации")
+
     $chkAutoPush = New-UiCheckBox -Parent $gitCard.Body -Text "Отправлять коммит без подтверждения" -Top 112 -Checked ([bool]$Existing.AutoConfirmGitPush)
     $tip.SetToolTip($chkAutoPush, "Окно со списком изменений не показывается: коммит и push выполняются сразу")
     $btnCleanClone = New-UiButton -Parent $gitCard.Body -Text "Начать с чистого клона" -Width 210 -Height 32 -Kind Secondary
@@ -1827,7 +1875,7 @@ function Show-SettingsForm {
     $lblClean.BackColor = $c.Card
     $gitCard.Body.Controls.Add($lblClean)
     Register-UiGrow -Parent $gitCard.Body -Box $tbRepo
-    Register-UiGrow -Parent $gitCard.Body -Box $tbBranch
+    Register-UiGrow -Parent $gitCard.Body -Box $cbBranch -Button $btnRefreshBranches
 
     $script:IBaseComboItems = @()
     $script:IBasesExtraFile = $null
@@ -1843,7 +1891,7 @@ function Show-SettingsForm {
             $ib = $tbFileBase.Text.Trim()
             if (-not $ib) { $ib = "База не выбрана" }
         }
-        $branch = $tbBranch.Text.Trim()
+        $branch = $cbBranch.Text.Trim()
         if (-not $branch) { $branch = "main" }
         $lblHeaderBase.Text = $ib
         $lblHeaderBranch.Text = "ветка $branch"
@@ -1919,9 +1967,57 @@ function Show-SettingsForm {
         }
     })
 
-    foreach ($tb in @($tbFileBase, $tbServerHost, $tbServerBase, $tbBranch)) {
+    foreach ($tb in @($tbFileBase, $tbServerHost, $tbServerBase)) {
         $tb.Add_TextChanged({ & $UpdateHeader })
     }
+    $cbBranch.Add_TextChanged({ & $UpdateHeader })
+
+    $btnRefreshBranches.Add_Click({
+        if ($script:IsBusy) { return }
+        $url = $tbRepo.Text.Trim()
+        if (-not $url) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Сначала укажите URL Git-репозитория.",
+                "1C Git Sync",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            return
+        }
+        $btnRefreshBranches.Enabled = $false
+        $btnRefreshBranches.Text = "Запрос..."
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            Initialize-WorkDir
+            Initialize-PortableGit -EmbeddedArchive $EmbeddedGit
+            Initialize-GitIdentity -GitExe $GitExe -GitHome $GitHome
+            $names = @(Get-GitRemoteBranchNames -GitExe $GitExe -RemoteUrl $url -GitHome $GitHome)
+            $current = $cbBranch.Text.Trim()
+            $cbBranch.Items.Clear()
+            foreach ($name in $names) { [void]$cbBranch.Items.Add($name) }
+            if ($current) { $cbBranch.Text = $current }
+            elseif ($names.Count -gt 0) { $cbBranch.Text = $names[0] }
+            Write-Log ("Веток на {0}: {1}" -f $url, $names.Count)
+            if ($names.Count -eq 0) {
+                [System.Windows.Forms.MessageBox]::Show(
+                    "На удалённом репозитории веток не найдено. Впишите имя ветки вручную — она будет создана при первой отправке.",
+                    "1C Git Sync",
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            }
+        }
+        catch {
+            Write-Log "Список веток: $_" "ERROR"
+            [System.Windows.Forms.MessageBox]::Show(
+                "Не удалось получить ветки:`r`n`r`n$_",
+                "1C Git Sync",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        }
+        finally {
+            $btnRefreshBranches.Text = "Обновить ветки"
+            $btnRefreshBranches.Enabled = $true
+        }
+    })
     $rbFile.Add_CheckedChanged($UpdateHeader)
     $rbServer.Add_CheckedChanged($UpdateHeader)
 
@@ -1940,7 +2036,7 @@ function Show-SettingsForm {
         TbUser        = $tbUser
         TbPass        = $tbPass
         TbRepo        = $tbRepo
-        TbBranch      = $tbBranch
+        CbBranch      = $cbBranch
         ChkAutoPush   = $chkAutoPush
         ChkMain       = $chkMain
         ChkExt        = $chkExt
@@ -2037,7 +2133,7 @@ function Read-UiConfig {
         $InfobasePath = $ui.TbFileBase.Text.Trim()
     }
 
-    $branch = $ui.TbBranch.Text.Trim()
+    $branch = $ui.CbBranch.Text.Trim()
     if (-not $branch) { $branch = "main" }
 
     $dumpMode = "Auto"
@@ -2663,21 +2759,22 @@ function Initialize-GitIdentity {
         New-Item -ItemType Directory -Path $GitHome -Force | Out-Null
     }
 
-    $Existing = & $GitExe config --global user.email 2>$null
+    # Через Invoke-Git: прямой вызов git при $ErrorActionPreference = Stop
+    # прерывает работу, если git пишет предупреждение в stderr
+    $Existing = Invoke-Git -GitExe $GitExe -GitArgs @("config", "--global", "user.email") -IgnoreExitCode -Quiet
 
-    if (-not $Existing) {
+    if (-not $Existing.Stdout.Trim()) {
         Write-Log "Настройка Git identity..."
-        & $GitExe config --global user.name "1C Git Sync" 2>&1 | Out-Null
-        & $GitExe config --global user.email "1c-git-sync@local" 2>&1 | Out-Null
+        Invoke-Git -GitExe $GitExe -GitArgs @("config", "--global", "user.name", "1C Git Sync") -Quiet | Out-Null
+        Invoke-Git -GitExe $GitExe -GitArgs @("config", "--global", "user.email", "1c-git-sync@local") -Quiet | Out-Null
     }
 
-    & $GitExe config --global core.autocrlf false 2>&1 | Out-Null
-    & $GitExe config --global core.safecrlf false 2>&1 | Out-Null
-    & $GitExe config --global core.longpaths true 2>&1 | Out-Null
-    & $GitExe config --global init.defaultBranch main 2>&1 | Out-Null
-    & $GitExe config --global advice.detachedHead false 2>&1 | Out-Null
-    & $GitExe config --global credential.helper manager 2>&1 | Out-Null
-    & $GitExe config --global credential.modalprompt true 2>&1 | Out-Null
+    foreach ($pair in @(
+            @("core.autocrlf", "false"), @("core.safecrlf", "false"), @("core.longpaths", "true"),
+            @("init.defaultBranch", "main"), @("advice.detachedHead", "false"),
+            @("credential.helper", "manager"), @("credential.modalprompt", "true"))) {
+        Invoke-Git -GitExe $GitExe -GitArgs @("config", "--global", $pair[0], $pair[1]) -Quiet | Out-Null
+    }
 }
 
 # === PORTABLE GIT: РАСПАКОВКА ===
