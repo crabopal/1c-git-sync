@@ -29,19 +29,38 @@ jobs:
             echo "1C Git Sync.exe is missing from the repository" >&2
             exit 1
           fi
-          mkdir -p dist/1c-git-sync
+          TAG="${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}"
+          GIT_SHA=$(sha256sum redist/PortableGit-64-bit.7z.exe | cut -d' ' -f1)
+
+          # Полный архив: для первой установки и для обновлений, где PortableGit изменился.
           # Архив остаётся плоским: обновление 2.0 копирует папку, где лежит My1CApp.ps1.
           # Уже установленная копия раскладывает файлы в src и redist после запуска.
+          mkdir -p dist/1c-git-sync
           cp src/My1CApp.ps1 src/run.bat README.md src/app.ico "1C Git Sync.exe" redist/PortableGit-64-bit.7z.exe dist/1c-git-sync/
-          TAG="${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}"
           printf '%s\n' "${TAG#v}" > dist/1c-git-sync/VERSION
           cd dist
           zip -r ../1c-git-sync.zip 1c-git-sync
+          cd ..
+
+          # Лёгкий архив без PortableGit: для обновлений, если PortableGit в установке не менялся.
+          mkdir -p dist-app/1c-git-sync
+          cp src/My1CApp.ps1 src/run.bat README.md src/app.ico "1C Git Sync.exe" dist-app/1c-git-sync/
+          printf '%s\n' "${TAG#v}" > dist-app/1c-git-sync/VERSION
+          cd dist-app
+          zip -r ../1c-git-sync-app.zip 1c-git-sync
+          cd ..
+
+          # Контрольная сумма PortableGit и его путь в установке (относительно папки программы).
+          printf 'sha256=%s\npath=redist/PortableGit-64-bit.7z.exe\n' "$GIT_SHA" > PortableGit.txt
+          cat PortableGit.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
-          files: 1c-git-sync.zip
+          files: |
+            1c-git-sync.zip
+            1c-git-sync-app.zip
+            PortableGit.txt
           generate_release_notes: true
           fail_on_unmatched_files: true

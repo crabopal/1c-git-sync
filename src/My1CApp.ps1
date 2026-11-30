@@ -154,7 +154,7 @@ $GitHome          = Join-Path $WorkDir "git-home"
 $GitRepo          = Join-Path $WorkDir "repo"
 $ConfigExportPath = Join-Path $GitRepo "Config"
 $ConfigPath       = Join-Path $WorkDir "config.json"
-$AppVersion       = "2.1.3"
+$AppVersion       = "2.1.4"
 $AppGitHubRepo    = "crabopal/1c-git-sync"
 
 # === ГЛОБАЛЬНЫЙ КОНТЕКСТ ПРОГРЕССА ===
@@ -1151,16 +1151,61 @@ function Get-LatestAppRelease {
     if (-not $asset -or -not $asset.browser_download_url) {
         throw "В последнем релизе нет файла 1c-git-sync.zip"
     }
+    # Лёгкий архив без PortableGit и файл с его SHA-256 и путём. Если их нет (старые релизы), качаем полный архив.
+    $appAsset = @($rel.assets) | Where-Object { $_.name -eq "1c-git-sync-app.zip" } | Select-Object -First 1
+    $gitInfoAsset = @($rel.assets) | Where-Object { $_.name -eq "PortableGit.txt" } | Select-Object -First 1
     $tag = [string]$rel.tag_name
     $ver = ConvertTo-AppVersion -Text $tag
     if (-not $ver) { $ver = ConvertTo-AppVersion -Text ([string]$rel.name) }
     if (-not $ver) { throw "Не удалось разобрать номер версии релиза: $tag" }
     return [PSCustomObject]@{
-        Tag     = $tag
-        Version = $ver
-        Url     = [string]$asset.browser_download_url
-        Size    = [int64]$asset.size
+        Tag        = $tag
+        Version    = $ver
+        Url        = [string]$asset.browser_download_url
+        Size       = [int64]$asset.size
+        AppUrl     = $(if ($appAsset) { [string]$appAsset.browser_download_url } else { "" })
+        AppSize    = $(if ($appAsset) { [int64]$appAsset.size } else { [int64]0 })
+        GitInfoUrl = $(if ($gitInfoAsset) { [string]$gitInfoAsset.browser_download_url } else { "" })
     }
+}
+
+# Относительный путь PortableGit внутри установки (например redist/PortableGit-64-bit.7z.exe) или $null.
+function Get-LocalPortableGitRelPath {
+    if (-not $EmbeddedGit -or -not (Test-Path -LiteralPath $EmbeddedGit)) { return $null }
+    $full = [System.IO.Path]::GetFullPath($EmbeddedGit)
+    $root = [System.IO.Path]::GetFullPath($AppDir).TrimEnd('\')
+    if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    return $full.Substring($root.Length + 1).Replace('\', '/')
+}
+
+function Get-LocalPortableGitSha {
+    if (-not $EmbeddedGit -or -not (Test-Path -LiteralPath $EmbeddedGit)) { return $null }
+    return (Get-FileHash -LiteralPath $EmbeddedGit -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+# Читает PortableGit.txt релиза: строки вида sha256=... и path=...
+function Read-PortableGitInfo {
+    param([string]$Url)
+    Initialize-Tls12
+    $text = [string](Invoke-RestMethod -Uri $Url -TimeoutSec 20 -Headers @{ "User-Agent" = "1c-git-sync" })
+    $sha = $null
+    $path = $null
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '^\s*sha256\s*=\s*([0-9a-fA-F]{64})\s*$') { $sha = $Matches[1].ToLowerInvariant() }
+        elseif ($line -match '^\s*path\s*=\s*(\S+)\s*$') { $path = $Matches[1] }
+    }
+    if (-not $sha -or -not $path) { return $null }
+    return [PSCustomObject]@{ Sha = $sha; Path = $path }
+}
+
+# 'app' — качаем лёгкий архив: PortableGit в установке совпадает с релизом по SHA-256 и пути.
+# 'full' — полный архив (первая установка, старые релизы, изменился PortableGit или его путь).
+function Get-UpdateDownloadMode {
+    param($Release, $LocalSha, $LocalPath, $GitInfo)
+    if (-not $Release.AppUrl -or -not $GitInfo) { return "full" }
+    if (-not $LocalSha -or -not $LocalPath) { return "full" }
+    if ($GitInfo.Sha -eq $LocalSha -and $GitInfo.Path -eq $LocalPath) { return "app" }
+    return "full"
 }
 
 function Save-HttpFile {
@@ -1257,8 +1302,26 @@ function Start-AppSelfUpdate {
         return
     }
 
+    # Если PortableGit в установке тот же, что в релизе, его не качаем: архив обновления меньше в десятки раз.
+    $gitInfo = $null
+    if ($rel.AppUrl -and $rel.GitInfoUrl) {
+        try { $gitInfo = Read-PortableGitInfo -Url $rel.GitInfoUrl }
+        catch { Write-Log "PortableGit.txt не прочитан, качаем полный архив: $_" "ERROR" }
+    }
+    $localSha = $null
+    try { $localSha = Get-LocalPortableGitSha } catch { Write-Log "Не удалось вычислить SHA-256 PortableGit: $_" "ERROR" }
+    $mode = Get-UpdateDownloadMode -Release $rel -LocalSha $localSha -LocalPath (Get-LocalPortableGitRelPath) -GitInfo $gitInfo
+    if ($mode -eq "app") {
+        $downloadUrl = $rel.AppUrl
+        $downloadNote = "PortableGit не менялся и не скачивается."
+    }
+    else {
+        $downloadUrl = $rel.Url
+        $downloadNote = "Скачивается полный архив, в нём PortableGit."
+    }
+
     $answer = [System.Windows.Forms.MessageBox]::Show(
-        "Доступна версия $($rel.Version) (сейчас $currentText).`r`n`r`nСкачать релиз и перезапустить программу?`r`nКаталог workdir не изменяется. Скрипт, run.bat, иконка и PortableGit переносятся в папки src и redist.",
+        "Доступна версия $($rel.Version) (сейчас $currentText).`r`n`r`nСкачать релиз и перезапустить программу?`r`n$downloadNote`r`nКаталог workdir не изменяется.",
         "Обновление 1C Git Sync",
         [System.Windows.Forms.MessageBoxButtons]::YesNo,
         [System.Windows.Forms.MessageBoxIcon]::Question)
@@ -1282,8 +1345,8 @@ function Start-AppSelfUpdate {
             Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
         }
 
-        Write-Log "Скачивание $($rel.Tag) из $($rel.Url)"
-        Save-HttpFile -Url $rel.Url -Dest $zipPath
+        Write-Log "Скачивание $($rel.Tag) из $downloadUrl (режим: $mode)"
+        Save-HttpFile -Url $downloadUrl -Dest $zipPath
         Test-Cancelled
 
         Set-Status -Text "Распаковка обновления..." -Percent 90
